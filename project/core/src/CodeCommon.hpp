@@ -511,6 +511,8 @@ namespace CodeCuda::FluidSimulation
     struct c_edges_view
     {
 
+        float *u_temp_reversed;
+        float *v_temp_reversed;
         float *u_input;
         float *v_input;
         float *u_output;
@@ -628,7 +630,20 @@ namespace CodeCuda::FluidSimulation
 
             return top * (wy) + bot * (1.0f - wy);
         }
+        __device__ vec2 SampleMinMax(float x, float y, int edge_w_in, int edge_h_in, float *edges)
+        {
 
+            x = clamp(x, 1.0f, float(edge_w_in - 2));
+            y = clamp(y, 1.0f, float(edge_h_in - 2));
+            float tl= edges[int(y + 1) * edge_w_in + int(x)];
+            float tr= edges[int(y + 1) * edge_w_in + (int(x) + 1)];
+            float bl= edges[(int(y)) * edge_w_in + int(x)];
+            float br= edges[(int(y)) * edge_w_in + (int(x) + 1)];
+            vec2 min_max;
+            min_max.x = min(tl, min(tr, min(bl, br)));
+            min_max.y = max(tl, max(tr, max(bl, br)));
+            return min_max;
+        }
         template <typename T>
         __device__ T SampleQuantity(float x, float y, int cells_w, int cells_h, const T *cell_quantity)
         {
@@ -851,7 +866,7 @@ namespace CodeCuda::FluidSimulation
             }
         }
 
-        __global__ void k_simulation_advection_u(int size, float dt, float dx, float dy, c_cells_view cells_data,
+    __global__ void k_simulation_advection_u(int size, float dt, float dx, float dy, c_cells_view cells_data,
                                                  c_edges_view edges_view)
         {
             uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -887,6 +902,100 @@ namespace CodeCuda::FluidSimulation
             edges_view.v_output[idx] =
                 SampleEdge(x_pos, y_pos, edges_view.edges_w_v, edges_view.edges_h_v, edges_view.v_input);
         }
+
+        __global__ void k_simulation_advection_u_forward(int size, float dt, float dx, float dy, c_cells_view cells_data,
+                                                 c_edges_view edges_view)
+        {
+            uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= size)
+                return;
+            int x = idx % edges_view.edges_w_u;
+            int y = idx / edges_view.edges_w_u;
+
+            //input contains advected we go forward now
+            float u = edges_view.u_output[idx];
+            float v = SampleEdge(float(x) - 0.5f, float(y) + 0.5f, edges_view.edges_w_v,
+                                 edges_view.edges_h_v, edges_view.v_output);
+            float pos[2] = {float(x), float(y)};
+            float x_pos = pos[0] + u * dt / dx;
+            float y_pos = pos[1] + v * dt / dy;
+            //we use output because we want to check on the advected data, in order to calculate the error
+            edges_view.u_temp_reversed[idx] =
+                SampleEdge(x_pos, y_pos, edges_view.edges_w_u, edges_view.edges_h_u, edges_view.u_output);
+        }
+
+        __global__ void k_simulation_advection_v_forward(int size, float dt, float dx, float dy, c_cells_view cells_data,
+                                                 c_edges_view edges_view)
+        {
+            uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= size)
+                return;
+
+            int x = idx % edges_view.edges_w_v;
+            int y = idx / edges_view.edges_w_v;
+            float u = SampleEdge(float(x) + 0.5f, float(y) - 0.5f, edges_view.edges_w_u,
+                                 edges_view.edges_h_u, edges_view.u_output);
+            float v = edges_view.v_output[idx];
+            float pos[2] = {float(x), float(y)};
+            float x_pos = pos[0] + u * dt / dx;
+            float y_pos = pos[1] + v * dt / dy;
+            //we use output because we want to check on the advected data, in order to calculate the error
+            edges_view.v_temp_reversed[idx] =
+                SampleEdge(x_pos, y_pos, edges_view.edges_w_v, edges_view.edges_h_v, edges_view.v_output);
+        }
+
+        __global__ void k_simulation_advection_u_combine(int size, float dt, float dx, float dy, c_cells_view cells_data,
+                                                 c_edges_view edges_view)
+        {
+            uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= size)
+                return;
+            int x = idx % edges_view.edges_w_u;
+            int y = idx / edges_view.edges_w_u;
+
+            //input contains advected we go forward now
+
+
+            float u = edges_view.u_input[idx];
+            float v = SampleEdge(float(x) - 0.5f, float(y) + 0.5f, edges_view.edges_w_v,
+                                 edges_view.edges_h_v, edges_view.v_input);
+
+            float x_pos = float(x) - u * dt / dx;
+            float y_pos = float(y) - v * dt / dy;
+            vec2 min_max = SampleMinMax(x_pos, y_pos, edges_view.edges_w_u, edges_view.edges_h_u, edges_view.u_input);
+
+            float phi_final_temp = edges_view.u_output[idx];
+            float phi_reversed_temp = edges_view.u_temp_reversed[idx];
+            float phi_base = edges_view.u_input[idx];
+
+            edges_view.u_output[idx] = clamp(phi_final_temp + (0.5f * (phi_base - phi_reversed_temp)), min_max.x, min_max.y);
+        }
+
+        __global__ void k_simulation_advection_v_combine(int size, float dt, float dx, float dy, c_cells_view cells_data,
+                                                 c_edges_view edges_view)
+        {
+            uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= size)
+                return;
+            int x = idx % edges_view.edges_w_v;
+            int y = idx / edges_view.edges_w_v;
+
+            float u = SampleEdge(float(x) + 0.5f, float(y) - 0.5f, edges_view.edges_w_u,
+                                 edges_view.edges_h_u, edges_view.u_input);
+            float v = edges_view.v_input[idx];
+            float x_pos = float(x) - u * dt / dx;
+            float y_pos = float(y) - v * dt / dy;
+            vec2 min_max = SampleMinMax(x_pos, y_pos, edges_view.edges_w_v, edges_view.edges_h_v, edges_view.v_input);
+
+            //input contains advected we go forward now
+            float phi_final_temp = edges_view.v_output[idx];
+            float phi_reversed_temp = edges_view.v_temp_reversed[idx];
+            float phi_base = edges_view.v_input[idx];
+
+            edges_view.v_output[idx] = clamp(phi_final_temp + (0.5f * (phi_base - phi_reversed_temp)), min_max.x, min_max.y);
+        }
+
+
         __global__ void k_simulation_advection_smoke(int size, float dt, float dx, float dy,
                                                      float smoke_disipation_factor, c_cells_view cells_data,
                                                      c_edges_view edges_view)
@@ -1176,10 +1285,15 @@ namespace CodeCuda::FluidSimulation
             edges_view.edges_h_u = edges_h_u;
             edges_view.edges_w_v = edges_w_v;
             edges_view.edges_h_v = edges_h_v;
+
+            CODE_API::CW_Malloc(&edges_view.u_temp_reversed, sizeof(float) * edge_count_u);
+            CODE_API::CW_Malloc(&edges_view.v_temp_reversed, sizeof(float) * edge_count_v);
+
             CODE_API::CW_Malloc(&edges_view.u_input, sizeof(float) * edge_count_u);
             CODE_API::CW_Malloc(&edges_view.v_input, sizeof(float) * edge_count_v);
             CODE_API::CW_Malloc(&edges_view.u_output, sizeof(float) * edge_count_u);
             CODE_API::CW_Malloc(&edges_view.v_output, sizeof(float) * edge_count_v);
+
             CODE_API::CW_Malloc(&edges_view.is_walls_u, sizeof(uint8_t) * edge_count_u);
             CODE_API::CW_Malloc(&edges_view.is_walls_v, sizeof(uint8_t) * edge_count_v);
 
@@ -1204,10 +1318,17 @@ namespace CodeCuda::FluidSimulation
                                 cudaMemcpyHostToDevice);
             CODE_API::CW_Memcpy(edges_view.v_input, edges_data.v.data(), sizeof(float) * edge_count_v,
                                 cudaMemcpyHostToDevice);
-            CODE_API::CW_Memcpy(edges_view.u_output, edges_data.u.data(), sizeof(float) * edge_count_u,
-                                cudaMemcpyHostToDevice);
-            CODE_API::CW_Memcpy(edges_view.v_output, edges_data.v.data(), sizeof(float) * edge_count_v,
-                                cudaMemcpyHostToDevice);
+            CODE_API::CW_Memcpy(edges_view.u_output, edges_view.u_input, sizeof(float) * edge_count_u,
+                                cudaMemcpyDeviceToDevice);
+            CODE_API::CW_Memcpy(edges_view.v_output, edges_view.v_input, sizeof(float) * edge_count_v,
+                                cudaMemcpyDeviceToDevice);
+
+            CODE_API::CW_Memcpy(edges_view.u_temp_reversed, edges_view.u_input, sizeof(float) * edge_count_u,
+                                cudaMemcpyDeviceToDevice);
+            CODE_API::CW_Memcpy(edges_view.v_temp_reversed, edges_view.v_input, sizeof(float) * edge_count_v,
+                                cudaMemcpyDeviceToDevice);
+
+
             CODE_API::CW_Memcpy(edges_view.is_walls_u, edges_data.is_walls_u.data(), sizeof(uint8_t) * edge_count_u,
                                 cudaMemcpyHostToDevice);
             CODE_API::CW_Memcpy(edges_view.is_walls_v, edges_data.is_walls_v.data(), sizeof(uint8_t) * edge_count_v,
@@ -2184,6 +2305,14 @@ namespace CodeCuda::FluidSimulation
             CodeSimulationDevice::k_simulation_advection_u<<<grid_u, block, 0, stream>>>(
                 edge_count_u, params.dt, dx, dy, cells_view, edges_view);
             CodeSimulationDevice::k_simulation_advection_v<<<grid_v, block, 0, stream>>>(
+                edge_count_v, params.dt, dx, dy, cells_view, edges_view);
+            CodeSimulationDevice::k_simulation_advection_u_forward<<<grid_u, block, 0, stream>>>(
+                edge_count_u, params.dt, dx, dy, cells_view, edges_view);
+            CodeSimulationDevice::k_simulation_advection_v_forward<<<grid_v, block, 0, stream>>>(
+                edge_count_v, params.dt, dx, dy, cells_view, edges_view);
+            CodeSimulationDevice::k_simulation_advection_u_combine<<<grid_u, block, 0, stream>>>(
+                edge_count_u, params.dt, dx, dy, cells_view, edges_view);
+            CodeSimulationDevice::k_simulation_advection_v_combine<<<grid_v, block, 0, stream>>>(
                 edge_count_v, params.dt, dx, dy, cells_view, edges_view);
         }
         void UpdateVelocityGPU(cudaStream_t stream)
