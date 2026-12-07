@@ -338,6 +338,12 @@ namespace CodeCuda
             return C_Res::OK;
         }
 
+        C_Res C_MapSolidMaskGPU(int w_source, int h_source, CodeCudaContext *code_cuda_context)
+        {
+            assert(simulation.ready_to_run && "Simulation was not inited");
+            simulation.MapSolidMaskGPU(w_source, h_source, (uint32_t*)code_cuda_context->mappedPtr, code_cuda_context->stream);
+            return C_Res::OK;
+        }
         C_Res C_AddPressureGPU(int x_pos, int y_pos, int radius, float value, CodeCudaContext *code_cuda_context)
         {
             assert(simulation.ready_to_run && "Simulation was not inited");

@@ -26,6 +26,12 @@ namespace code_math
         {
         }
 
+
+        __host__ __device__
+        constexpr vec2(int x, int y)
+            : x(float(x)), y(float(y))
+        {
+        }
         __host__ __device__
         constexpr vec2(float x, float y)
             : x(x), y(y)

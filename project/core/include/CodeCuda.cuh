@@ -137,6 +137,7 @@ namespace CodeCuda
                                CodeCudaContext *code_cuda_context);
         C_Res C_AddSmokeGPU(int x_pos, int y_pos, int radius, float val_x, float val_y, float val_z, float density,
                             CodeCudaContext *code_cuda_context);
+        C_Res C_MapSolidMaskGPU(int w_source, int h_source, CodeCudaContext *code_cuda_context);
         C_Res C_AddPressureGPU(int x_pos, int y_pos, int radius, float value,
                                CodeCudaContext *code_cuda_context);
         C_Res C_SetSimulationParams(const sim_params *params);

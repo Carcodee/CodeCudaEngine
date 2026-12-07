@@ -360,7 +360,7 @@ namespace CodeCuda::FluidSimulation
                 int x = i % w;
                 int y = i / w;
                 // is_walls[i] = IsBoundary(x, y);
-                solid_speeds[i] = vec2(0.0, 0.0);
+                solid_speeds[i] = vec2(0.0f, 0.0f);
             }
         }
         void Reset()
@@ -544,6 +544,26 @@ namespace CodeCuda::FluidSimulation
             return values[y * w + x];
         }
 
+
+        __device__ uint8_t GetCellIsSolid(int x, int y, int w, int h, uint8_t *is_walls, vec2 *solid_vel = nullptr)
+        {
+            if (x < 0 || y < 0 || x >= w || y >= h)
+            {
+                return 2;
+            }
+            // if (solid_vel != nullptr)
+            // {
+            //     return is_walls[y * w + x] == 1 && solid_vel[y * w + x].x < epsilon && solid_vel[y * w + x].y <
+            //     epsilon
+            //         ? 0.0f
+            //         : 1.0f;
+            // }
+            // else
+            // {
+            //     return is_walls[y * w + x] == 1 ? 0.0f : 1.0f;
+            // }
+            return is_walls[y * w + x];
+        }
         __device__ float GetCellFluidState(int x, int y, int w, int h, uint8_t *is_walls, vec2 *solid_vel = nullptr)
         {
             if (x < 0 || y < 0 || x >= w || y >= h)
@@ -615,15 +635,19 @@ namespace CodeCuda::FluidSimulation
         __device__ float SampleEdge(float x, float y, int edge_w_in, int edge_h_in, float *edges_old)
         {
 
-            x = clamp(x, 1.0f, float(edge_w_in - 2));
-            y = clamp(y, 1.0f, float(edge_h_in - 2));
-            float tl_u_prev = edges_old[int(y + 1) * edge_w_in + int(x)];
-            float tr_u_prev = edges_old[int(y + 1) * edge_w_in + (int(x) + 1)];
-            float bl_u_prev = edges_old[(int(y)) * edge_w_in + int(x)];
-            float br_u_prev = edges_old[(int(y)) * edge_w_in + (int(x) + 1)];
+            x = clamp(x, 0.0f, float(edge_w_in - 1));
+            y = clamp(y, 0.0f, float(edge_h_in - 1));
+            const int x0 = int(x);
+            const int y0 = int(y);
+            const int x1 = min(x0 + 1, edge_w_in - 1);
+            const int y1 = min(y0 + 1, edge_h_in - 1);
+            float tl_u_prev = edges_old[y1 * edge_w_in + x0];
+            float tr_u_prev = edges_old[y1 * edge_w_in + x1];
+            float bl_u_prev = edges_old[y0 * edge_w_in + x0];
+            float br_u_prev = edges_old[y0 * edge_w_in + x1];
 
-            float wx = x - floor(x);
-            float wy = y - floor(y);
+            float wx = x - x0;
+            float wy = y - y0;
 
             float top = tl_u_prev * (1.0f - wx) + tr_u_prev * (wx);
             float bot = bl_u_prev * (1.0f - wx) + br_u_prev * (wx);
@@ -633,8 +657,8 @@ namespace CodeCuda::FluidSimulation
         __device__ vec2 SampleMinMax(float x, float y, int edge_w_in, int edge_h_in, float *edges)
         {
 
-            x = clamp(x, 1.0f, float(edge_w_in - 2));
-            y = clamp(y, 1.0f, float(edge_h_in - 2));
+            x = clamp(x, 0.0f, float(edge_w_in - 1));
+            y = clamp(y, 0.0f, float(edge_h_in - 1));
             float tl= edges[int(y + 1) * edge_w_in + int(x)];
             float tr= edges[int(y + 1) * edge_w_in + (int(x) + 1)];
             float bl= edges[(int(y)) * edge_w_in + int(x)];
@@ -831,10 +855,6 @@ namespace CodeCuda::FluidSimulation
                 float press_l = GetCellPressure(x - 1, y, cells_data.w, cells_data.h, cells_data.pressures_input) *
                     GetCellFluidState(x - 1, y, cells_data.w, cells_data.h, cells_data.is_walls);
                 edges_view.u_output[idx] = edges_view.u_output[idx] - (k * (press_r - press_l));
-            }
-            else
-            {
-                edges_view.u_output[idx] = 0.0f;
             }
         }
 
@@ -1155,27 +1175,71 @@ namespace CodeCuda::FluidSimulation
             cells_view.pressures_input[cell_idx] += value;
         }
 
-        __global__ void k_simulation_update_speeds_based_on_solids(int size, c_cells_view cells_view,
+        __global__ void k_simulation_u_update_is_solid(int size, c_cells_view cells_view,
                                                                    c_edges_view edges_view)
         {
-            uint32_t idx = blockDim.x * blockIdx.x + threadIdx.x;
+            auto idx = int32_t(blockDim.x * blockIdx.x + threadIdx.x);
             if (idx >= size)
             {
                 return;
             }
-            uint32_t x = idx % cells_view.w;
-            uint32_t y = idx / cells_view.w;
-            int l = -1;
-            int r = -1;
-            int t = -1;
-            int b = -1;
-            GetCellEdgesIdxs(x, y, edges_view.edges_w_u, edges_view.edges_w_v, l, r, t, b);
-            vec2 &speed = cells_view.solid_speeds[idx];
-            edges_view.u_output[l] = speed.x;
-            edges_view.u_output[r] = speed.x;
-            edges_view.v_output[b] = speed.y;
-            edges_view.v_output[t] = speed.y;
+            int32_t x = idx % edges_view.edges_w_u;
+            int32_t y = idx / edges_view.edges_w_u;
+
+            uint8_t is_wall_r = GetCellIsSolid(x, y, cells_view.w, cells_view.h, cells_view.is_walls);
+            uint8_t is_wall_l = GetCellIsSolid(x - 1, y, cells_view.w, cells_view.h, cells_view.is_walls);
+
+            edges_view.is_walls_u[idx] = (is_wall_l == 1 || is_wall_r == 1);
         }
+        __global__ void k_simulation_v_update_is_solid(int size, c_cells_view cells_view,
+                                                                   c_edges_view edges_view)
+        {
+            auto idx = int32_t(blockDim.x * blockIdx.x + threadIdx.x);
+            if (idx >= size)
+            {
+                return;
+            }
+            int32_t x = idx % edges_view.edges_w_v;
+            int32_t y = idx / edges_view.edges_w_v;
+
+            uint8_t is_wall_t = GetCellIsSolid(x, y, cells_view.w, cells_view.h, cells_view.is_walls);
+            uint8_t is_wall_b = GetCellIsSolid(x, y - 1, cells_view.w, cells_view.h, cells_view.is_walls);
+
+            edges_view.is_walls_v[idx] = (is_wall_b == 1 || is_wall_t == 1);
+        }
+        __global__ void k_map_solid_cells(uint32_t size, vec2 map_size, const uint32_t* mask,  c_cells_view cells_view, c_edges_view edges_view)
+        {
+            uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= size)
+                return;
+
+            int x = idx % cells_view.w;
+            int y = idx / cells_view.w;
+
+
+            vec2 uv = {x / float(cells_view.w - 1), y / float(cells_view.h - 1)};
+            int source_pos_x = int(uv.x * (map_size.x - 1));
+            int source_pos_y = int(uv.y * (map_size.y - 1));
+            int base_offset = source_pos_y * int(map_size.x) + source_pos_x;
+            int cell_value = mask[base_offset];
+            cells_view.is_walls[y * cells_view.w + x] = uint8_t(cell_value);
+        }
+
+        __global__ void k_simulation_update_cell_states(int size, c_cells_view cells_view, c_edges_view edges_view)
+        {
+            const int idx = blockDim.x * blockIdx.x + threadIdx.x;
+            if (idx >= size)
+                return;
+
+            const int x = idx % cells_view.w;
+            const int y = idx / cells_view.w;
+            const float u_left = GetEdgeState(x, y, edges_view.edges_w_u, edges_view.is_walls_u);
+            const float u_right = GetEdgeState(x + 1, y, edges_view.edges_w_u, edges_view.is_walls_u);
+            const float v_bottom = GetEdgeState(x, y, edges_view.edges_w_v, edges_view.is_walls_v);
+            const float v_top = GetEdgeState(x, y + 1, edges_view.edges_w_v, edges_view.is_walls_v);
+            cells_view.edges_states_count[idx] = static_cast<uint8_t>(u_left + u_right + v_bottom + v_top);
+        }
+
     } // namespace CodeSimulationDevice
 
     struct c_grid
@@ -1262,6 +1326,14 @@ namespace CodeCuda::FluidSimulation
                     static_cast<uint8_t>(edges_data.GetStateU(x, y) + edges_data.GetStateU(x + 1, y) +
                                          edges_data.GetStateV(x, y) + edges_data.GetStateV(x, y + 1));
             }
+        }
+        void UpdateCellStatesGPU(cudaStream_t stream)
+        {
+            const int cell_count = cells_view.w * cells_view.h;
+            dim3 block(1024, 1, 1);
+            dim3 grid((cell_count + block.x - 1) / block.x, 1, 1);
+            CodeSimulationDevice::k_simulation_update_cell_states<<<grid, block, 0, stream>>>(
+                cell_count, cells_view, edges_view);
         }
         void InitViews()
         {
@@ -1402,6 +1474,8 @@ namespace CodeCuda::FluidSimulation
             CODE_API::CW_Free(edges_view.v_input);
             CODE_API::CW_Free(edges_view.u_output);
             CODE_API::CW_Free(edges_view.v_output);
+            CODE_API::CW_Free(edges_view.v_temp_reversed);
+            CODE_API::CW_Free(edges_view.u_temp_reversed);
             CODE_API::CW_Free(edges_view.is_walls_u);
             CODE_API::CW_Free(edges_view.is_walls_v);
         }
@@ -1474,33 +1548,28 @@ namespace CodeCuda::FluidSimulation
                 std::swap(cells_view.pressures_input, cells_view.pressures_output);
             }
         }
-        void BeginSolidUpdate(cudaStream_t stream)
-        {
-            int cell_count = w * h;
-            if (solid_update_requested)
-            {
 
-                CODE_API::CW_Memcpy(cells_view.solid_speeds, cells_data.solid_speeds.data(), sizeof(vec2) * cell_count,
-                                    cudaMemcpyHostToDevice);
-                dim3 block(1024, 1, 1);
-                dim3 grid((w * h + block.x - 1) / block.x, 1, 1);
-                CodeSimulationDevice::k_simulation_update_speeds_based_on_solids<<<grid, block, 0, stream>>>(
-                    cell_count, cells_view, edges_view);
-            }
-        }
-        void FinalizeSolidUpdate(cudaStream_t stream)
+        void MapSolidMaskGPU(int source_w, int source_h, uint32_t *d_mask, cudaStream_t stream)
         {
-            if (solid_update_requested)
-            {
-                // CopyHostToDevice(cells_view.pressures_input, cells_view.smoke_output, edges_view.u_output,
-                //                  edges_view.v_output);
-                solid_update_requested = false;
-            }
+            dim3 block(1024, 1, 1);
+            dim3 grid((w * h + block.x - 1) / block.x, 1, 1);
+            CodeSimulationDevice::k_map_solid_cells<<<grid, block, 0, stream>>>(
+                w * h, vec2(source_w, source_h), d_mask, cells_view, edges_view);
+
+            const int edge_count_u = edges_w_u * edges_h_u;
+            grid = dim3((edge_count_u + block.x - 1) / block.x, 1, 1);
+            CodeSimulationDevice::k_simulation_u_update_is_solid<<<grid, block, 0, stream>>>(
+                edge_count_u, cells_view, edges_view);
+
+            const int edge_count_v = edges_w_v * edges_h_v;
+            grid = dim3((edge_count_v + block.x - 1) / block.x, 1, 1);
+            CodeSimulationDevice::k_simulation_v_update_is_solid<<<grid, block, 0, stream>>>(
+                edge_count_v, cells_view, edges_view);
+            UpdateCellStatesGPU(stream);
         }
 
         void UpdateSimulationGPU(cudaStream_t stream)
         {
-            // BeginSolidUpdate(stream);
             // vel output is stored in u_output
             ApplyForcesGPU(stream);
             // vel output is stored in u_output
@@ -1516,8 +1585,6 @@ namespace CodeCuda::FluidSimulation
             // vel output is stored in u_output
             UpdateVelocityGPU(stream);
             // vel output is stored in u_output
-
-            // FinalizeSolidUpdate(stream);
 
             AdvectSmokeGPU(stream);
             DiffuseSmokeGPU(stream);
